@@ -242,6 +242,14 @@ The reader handles timeline commands, literal and constant pool pushes,
 variables, member access, common expressions and trace calls. It can also
 recover named functions with parameters, returns, forward conditionals,
 two-way branches and loops whose back edge reaches the start of the condition.
+If two forward branches each leave a single value at the same join,
+REA can show a conditional expression such as `return (ready ? 1 : 0);`.
+Only the selected arm runs. Both arms must stay free of statements and
+leave earlier operands intact. Nested choices follow the same rules.
+A call such as `ready ? yes() : no()` can stand on its own when both
+arms are calls or deletions. If either arm can select a timeline object,
+a computed property read must still avoid generated register names.
+
 A named function appears as an assignment where the action list defines
 it. An anonymous function stays in the expression that uses it. For
 example, a prototype assignment can appear as
@@ -837,8 +845,11 @@ return. A type or register number inside an initializer cannot introduce
 a branch. A missing or repeated catch initializer keeps the method opaque. Both
 paths can refer to the remaining locals in their original order. For example, `var local4 = null;`
 before `try` and `local4 = caught3;` inside `catch` name the same register.
-The reader accepts signed bytes, booleans, `NaN` and null initializers
-with a matching conversion. A local can also start with a public property
+The reader accepts signed bytes and shorts, booleans, `NaN` and null
+initializers with a matching conversion. For example, Apache Royale can
+encode `-32768` as a five-byte `pushshort` operand. REA reads both that
+sign-extended form and the shorter encoding in expressions, closures and
+catch initializers. A local can also start with a public property
 read followed by a coercion, or an integer calculation on a known register
 and a signed byte. The calculation must use `add_i`, `subtract_i` or
 `multiply_i` followed by conversion to `int`. The listing keeps these

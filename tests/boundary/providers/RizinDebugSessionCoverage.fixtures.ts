@@ -35,12 +35,33 @@ type InjectedSpawnProcess = NonNullable<
   RizinTestManagerOptions["spawnProcess"]
 >;
 
+export const rizinCommandLoop = (
+  reply: string,
+  readyFrame = '"\\0"',
+): string => `process.stdout.write(${readyFrame});
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+  for (;;) {
+    const boundary = input.indexOf("\\n");
+    if (boundary < 0) break;
+    const line = input.slice(0, boundary);
+    input = input.slice(boundary + 1);
+    ${reply}
+  }
+});`;
+
 export const incompleteStop: typeof stopOwnedDebuggerProcess = async (
   session,
   name,
 ) => {
   await stopOwnedDebuggerProcess(session, name);
-  return { status: "incomplete", reason: "injected stop uncertainty" };
+  return {
+    status: "incomplete",
+    code: "stop-failed",
+    reason: "injected stop uncertainty",
+  };
 };
 
 export const abortOnCheck = (
@@ -197,8 +218,6 @@ export const createRizinCoverageHarness = (
   const ownedProcesses = new Set<ProviderProcessSupervisor>();
   const spawnOwnedProcess: InjectedSpawnProcess = async (options) => {
     const launched = await spawnOwnedProviderProcess(options);
-    // The fixture owns these fake children independently of the manager's
-    // intentionally uncertain debugger/inferior lifecycle.
     ownedProcesses.add(
       new ProviderProcessSupervisor(
         { ...launched, ownsProcessLifetime: true },
@@ -233,8 +252,12 @@ export const createRizinCoverageHarness = (
   const start = async (
     provider: string,
     options: RizinTestManagerOptions = {},
+    environment: Readonly<NodeJS.ProcessEnv> = {},
   ): Promise<{ manager: RizinDebugSessionManager; sessionId: string }> => {
-    const manager = createManager({ REA_RIZIN_COMMAND: provider }, options);
+    const manager = createManager(
+      { REA_RIZIN_COMMAND: provider, ...environment },
+      options,
+    );
     const result = await manager.start({
       path: "/tmp/coverage-target",
       inferior_tty: await rizinTestInferiorTty(),
@@ -245,9 +268,10 @@ export const createRizinCoverageHarness = (
   const startInjected = async (
     spawnProcess: InjectedSpawnProcess,
     options: RizinTestManagerOptions = {},
+    environment: Readonly<NodeJS.ProcessEnv> = {},
   ) => {
     const manager = createManager(
-      { REA_RIZIN_COMMAND: "injected-rizin" },
+      { REA_RIZIN_COMMAND: "injected-rizin", ...environment },
       { ...options, spawnProcess },
     );
     const started = await manager.start({
@@ -280,7 +304,6 @@ export const createRizinCoverageHarness = (
         ownedProcesses.delete(supervisor);
       }
     }
-    // Keep ownership and fixture files available when cleanup needs a retry.
     if (failures.length > 0)
       throw new AggregateError(failures, "Fake Rizin fixture cleanup failed");
     for (const directory of directories) {

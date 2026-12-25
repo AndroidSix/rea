@@ -1,16 +1,16 @@
 import * as operationParser from "../../domain/apiContract/GraphqlOperationFacts.js";
+import * as schemaParser from "../../domain/apiContract/GraphqlSchemaFacts.js";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../resources/ArtifactResourceScope.js";
 import { parseEvidence } from "../../domain/evidence.js";
 import { graphqlContractSchema } from "../../domain/apiContract/graphqlContract.js";
 import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
 import { createTestTempDirectory } from "../../../tests/fixtures/temporaryDirectory.js";
 import { inspectApiContractEvidence } from "./ApiContractService.js";
 import * as parser from "../../domain/apiContract/parseGraphqlContract.js";
-import * as reader from "./ApiContractRead.js";
 
 const files = async (
   schema: string | Uint8Array,
@@ -84,7 +84,6 @@ it.each(["path", "operations_path"] as const)(
     );
     await withScope(async (resources) => {
       const result = await inspectApiContractEvidence(input, resources);
-      expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Expected invalid UTF-8");
       expect(result.error._tag).toBe("AnalysisInputError");
       expect(projectAnalysisError(result.error)).toMatchObject({
@@ -148,7 +147,6 @@ it("attributes auxiliary file admission failures to operations_path and retains 
       { ...input, operations_path: join(input.path, "missing") },
       resources,
     );
-    expect(missing.ok).toBe(false);
     if (missing.ok) throw new Error("Expected missing operation file");
     expect(projectAnalysisError(missing.error)).toMatchObject({
       details: { issues: [{ path: ["operations_path"] }] },
@@ -177,13 +175,20 @@ it("keeps real SDL facts on cooperative cancellation rather than dropping them w
       " }",
   );
   const controller = new AbortController();
-  const real = reader.readApiContract;
+  const real = schemaParser.collectGraphqlSchemaFacts;
   const scheduled = vi
-    .spyOn(reader, "readApiContract")
-    .mockImplementationOnce(async (...args) => {
-      const result = await real(...args);
-      setImmediate(() => controller.abort("after-read"));
-      return result;
+    .spyOn(schemaParser, "collectGraphqlSchemaFacts")
+    .mockImplementationOnce(function* (...args) {
+      const steps = real(...args);
+      try {
+        expect(steps.next().done).toBe(false);
+        expect(args[2].fields.length).toBeGreaterThan(0);
+        setImmediate(() => controller.abort("within-schema-facts"));
+        yield;
+        yield* steps;
+      } finally {
+        steps.return(undefined);
+      }
     });
   try {
     await withScope(async (resources) => {
@@ -192,7 +197,7 @@ it("keeps real SDL facts on cooperative cancellation rather than dropping them w
       });
       if (result.ok) throw new Error("Expected cancellation");
       expect(result.error._tag).toBe("AnalysisCancelledError");
-      expect(result.error.cause).toBe("after-read");
+      expect(result.error.cause).toBe("within-schema-facts");
       const report = reportOf(result.error.partialObservation);
       expect(report.fields.length).toBeGreaterThan(0);
       expect(report.fields.length).toBeLessThan(1000);
@@ -242,6 +247,34 @@ it("applies the selected file allowance to the auxiliary document and retains it
     );
     if (result.ok) throw new Error("Expected auxiliary file capacity refusal");
     expect(result.error._tag).toBe("AnalysisResourceConstraintError");
+    const projected = projectAnalysisError(result.error);
+    expect(projected).toMatchObject({
+      code: "resource_constraint",
+      retryable: false,
+      details: {
+        limit: {
+          control_kind: "parameter",
+          parameter: "max_file_bytes",
+          effective_value: 32,
+          unit: "bytes",
+          minimum: 1,
+          maximum: 33_554_432,
+          default_value: 33_554_432,
+          applies_at: "next_call",
+          required_value: 128,
+        },
+        refusal: {
+          kind: "adjustable_budget",
+          operation: "inspect_api_contract",
+          control: "max_file_bytes",
+          effective_value: 32,
+          unit: "bytes",
+          range: { minimum: 1, maximum: 33_554_432 },
+          default_value: 33_554_432,
+          required_value: 128,
+        },
+      },
+    });
     const partial = reportOf(result.error.partialObservation);
     expect(partial.artifact.path).toBe(input.path);
     expect(partial.operations_artifact).toBeNull();

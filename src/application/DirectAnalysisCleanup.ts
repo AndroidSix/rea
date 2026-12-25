@@ -1,8 +1,6 @@
 import type { AnalysisError } from "../domain/analysisErrorBase.js";
-import {
-  childFailureDiagnostics,
-  projectAnalysisError,
-} from "../domain/analysisErrorProjection.js";
+import { childFailureDiagnostics } from "../domain/analysisErrorProjection.js";
+import type { AnalysisResultWithSources } from "./investigation/recordEvidenceSources.js";
 import {
   analysisErrorUserMessage,
   composedCallerGuidance,
@@ -10,50 +8,47 @@ import {
 import { jsonValueSchema, type JsonValue } from "../domain/jsonValue.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { err, type Result } from "../domain/result.js";
-import type { AnalysisExecution } from "./AnalysisProvider.js";
-import type { BinarySession } from "./binary/BinarySession.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
+import type { AnalysisExecution } from "../ports/AnalysisProvider.js";
+import type { BinarySessionPort } from "./binary/BinarySessionPort.js";
 import {
-  tryParseEvidence,
-  withEvidenceCallerInputPath,
-} from "../domain/evidence.js";
+  analysisErrorWithCloseRejection,
+  withInheritedCleanupOwnership,
+} from "../domain/analysisErrorCleanup.js";
 
-/**
- * Project a one-shot failure for its invocation, which has released its
- * provider session and runtime settings by the time the caller reads it.
- */
-export const projectInvocationFailure = (
-  error: AnalysisError,
-): ReturnType<typeof projectAnalysisError> =>
-  projectAnalysisError(error, "invocation");
+export interface DirectAnalysisContext {
+  readonly callerInputPath?: string;
+  readonly cleanup?: {
+    readonly error: AnalysisError;
+    readonly result: Result<JsonValue, AnalysisError>;
+  };
+}
 
-/** Add the actual outer request path to authenticated partial Evidence. */
-export const projectDirectAnalysisFailure = (
+export type DirectAnalysisResult<Value> = AnalysisResultWithSources<Value> &
+  DirectAnalysisContext;
+
+export const directAnalysisFailure = (
   error: AnalysisError,
   callerInputPath: string,
-): ReturnType<typeof projectAnalysisError> => {
-  const projection = projectInvocationFailure(error);
-  const observation = tryParseEvidence(projection.details?.partial_observation);
-  return observation === undefined
-    ? projection
-    : {
-        ...projection,
-        details: {
-          ...projection.details,
-          partial_observation: withEvidenceCallerInputPath(
-            observation,
-            callerInputPath,
-          ),
-        },
-      };
-};
+) => ({ ok: false as const, error, callerInputPath });
 
-/** Await one-shot cleanup and retain either the outcome or both failures. */
-export const withSessionCleanup = async <Value>(
-  session: BinarySession,
+export const directAnalysisCleanupFailure = (
+  result: Result<JsonValue, AnalysisError>,
+  error: AnalysisError,
+  callerInputPath?: string,
+) => ({
+  ok: false as const,
+  error: result.ok
+    ? failedFinalization(error)
+    : analysisErrorWithCloseRejection(result.error, error),
+  cleanup: { error, result },
+  ...(callerInputPath === undefined ? {} : { callerInputPath }),
+});
+
+export const withSessionCleanup = async <Value, CleanupFailure = Value>(
+  session: Pick<BinarySessionPort, "close">,
   operation: () => Promise<Value>,
-  onCleanupFailure: (value: Value, error: AnalysisError) => Value,
-): Promise<Value> => {
+  onCleanupFailure: (value: Value, error: AnalysisError) => CleanupFailure,
+): Promise<Value | CleanupFailure> => {
   let value: Value;
   try {
     value = await operation();
@@ -71,69 +66,15 @@ export const withSessionCleanup = async <Value>(
   return closed.ok ? value : onCleanupFailure(value, closed.error);
 };
 
-/** Project typed one-shot outcomes only after execution and cleanup settle. */
-export const directAnalysisCleanupFailure = (
-  result: Result<JsonValue, AnalysisError>,
+const failedFinalization = (
   error: AnalysisError,
-  callerInputPath?: string,
-): JsonValue => {
-  const project = (failure: AnalysisError) =>
-    callerInputPath === undefined
-      ? projectInvocationFailure(failure)
-      : projectDirectAnalysisFailure(failure, callerInputPath);
-  const cleanup = project(error);
-  if (!result.ok) {
-    const primary = project(result.error);
-    const combined = analysisErrorWithCleanupFailure(result.error, error);
-    return {
-      error: "Analysis failed",
-      ...primary,
-      code: "cleanup_incomplete",
-      retryable: false,
-      remediation: cleanup.remediation,
-      details: {
-        ...primary.details,
-        // The domain composition owns the union of still-retained resources;
-        // neither projection may overwrite the other owner's cleanup state.
-        resources: [...combined.cleanupResources],
-        cleanup: "incomplete",
-        execution_failure: primary.details?.execution_failure ?? primary.code,
-        cleanup_error: cleanup,
-      },
-    };
-  }
-  return {
-    error: "Analysis failed",
-    ...cleanup,
-    code: "cleanup_incomplete",
-    retryable: false,
-    details: {
-      ...cleanup.details,
-      cleanup: "incomplete",
-      partial_observation: result.value,
-    },
-  };
-};
-
-/** Preserve managed observations or the original typed failure in diagnostics. */
-export const managedAnalysisCleanupFailure = (
-  result: Result<AnalysisExecution, AnalysisError>,
-  error: AnalysisError,
-): Result<AnalysisExecution, AnalysisError> => {
-  // A close rejection without a live cleanup state has unknown completion;
-  // an empty dependency set must not turn that rejection into confirmed cleanup.
-  if (!result.ok) {
-    const failure = analysisErrorWithCleanupFailure(result.error, error);
-    return err(
-      error.cleanupIncomplete
-        ? failure.bindCleanupDependencies([result.error, error])
-        : failure,
-    );
-  }
+  completed?: JsonValue,
+): AnalysisError => {
   const failure = new ProviderAdapterError(
     error instanceof ProviderAdapterError ? error.providerId : "rea",
     "close_binary",
     {
+      cleanupPrimary: error,
       cause: error,
       ...composedCallerGuidance({ remediation: error }),
       cleanup: {
@@ -142,13 +83,21 @@ export const managedAnalysisCleanupFailure = (
       },
       ...childFailureDiagnostics(
         { cleanup_error: { error } },
-        { partial_observation: jsonValueSchema.parse(result.value) },
+        completed === undefined
+          ? undefined
+          : { partial_observation: completed },
       ),
     },
   );
-  return err(
-    error.cleanupIncomplete
-      ? failure.bindCleanupDependencies([error])
-      : failure,
-  );
+  return withInheritedCleanupOwnership(failure, error);
 };
+
+export const managedAnalysisCleanupFailure = (
+  result: Result<AnalysisExecution, AnalysisError>,
+  error: AnalysisError,
+): Result<AnalysisExecution, AnalysisError> =>
+  err(
+    result.ok
+      ? failedFinalization(error, jsonValueSchema.parse(result.value))
+      : analysisErrorWithCloseRejection(result.error, error),
+  );

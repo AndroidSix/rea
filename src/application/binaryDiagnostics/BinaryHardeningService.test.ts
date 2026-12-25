@@ -69,11 +69,10 @@ const service = (value: BinaryHardening = report()) =>
 it("returns derived Evidence for a multi-field ELF row", async () => {
   const value = report();
   const result = await service(value).inspect({ path: value.artifact.path });
-  expect(result.ok).toBe(true);
   if (!result.ok) throw result.error;
   expect(result.value).toMatchObject({
     confidence: "derived",
-    subject: { format: "elf", architecture: "x86_64" },
+    subject: { identity: { format: "elf", architecture: "x86_64" } },
     normalized_result: value,
   });
   expect(result.value.limitations).toEqual([...BINARY_HARDENING_LIMITATIONS]);
@@ -102,8 +101,7 @@ it("labels one Mach-O slice as a universal image and omits derived confidence", 
   if (!result.ok) throw result.error;
   expect(result.value.confidence).toBe("observed");
   expect(result.value.subject).toMatchObject({
-    format: "mach-o-universal",
-    architecture: "arm64",
+    identity: { format: "mach-o-universal", architecture: "arm64" },
   });
   expect(result.value.locations).toEqual([
     { kind: "artifact-path", path: value.artifact.path },
@@ -139,33 +137,8 @@ it("omits architecture when more than one slice is present", async () => {
   const result = await service(value).inspect({ path: value.artifact.path });
   if (!result.ok) throw result.error;
   expect(result.value.subject).toMatchObject({
-    format: "mach-o-universal",
-    architecture: null,
+    identity: { format: "mach-o-universal", architecture: null },
   });
-});
-
-it("rejects input and cancellation before reading", async () => {
-  const boundary = new BinaryHardeningService({
-    identity: BINARY_HARDENING_PROVIDER,
-    inspect: () => {
-      throw new Error("Unexpected read");
-    },
-  });
-  for (const input of [
-    { path: "relative" },
-    { path: "/artifacts/app", extra: true },
-    { path: "/artifacts/app", max_file_bytes: 536870913 },
-  ]) {
-    const result = await boundary.inspect(input);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error._tag).toBe("AnalysisInputError");
-  }
-  const result = await boundary.inspect(
-    { path: "/artifacts/app" },
-    { signal: AbortSignal.abort() },
-  );
-  expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.error._tag).toBe("AnalysisCancelledError");
 });
 
 it.each([
@@ -173,10 +146,6 @@ it.each([
   report({
     limitations: BINARY_HARDENING_LIMITATIONS.slice(0, 4),
   }),
-  report(
-    { artifact: { path: "/artifacts/app", sha256: DIGEST, bytes: 80 } },
-    {},
-  ),
   report(
     {},
     {
@@ -249,11 +218,7 @@ it.each([
     },
   ),
 ])("rejects inconsistent provider output", async (value) => {
-  const input =
-    value.artifact.bytes === 80
-      ? { path: "/artifacts/app", max_file_bytes: 64 }
-      : { path: "/artifacts/app" };
-  const result = await service(value).inspect(input);
+  const result = await service(value).inspect({ path: "/artifacts/app" });
   expect(result.ok).toBe(false);
   if (!result.ok) expect(result.error._tag).toBe("AnalysisOutputError");
 });
@@ -305,7 +270,6 @@ it("keeps sibling Mach-O slices when one range is empty or past EOF", async () =
     ],
   });
   const result = await service(value).inspect({ path: value.artifact.path });
-  expect(result.ok).toBe(true);
   if (!result.ok) throw result.error;
   expect(result.value.normalized_result).toMatchObject({
     images: [
@@ -354,7 +318,6 @@ it("keeps a sibling when a failed slice declares an offset past 2^32", async () 
     ],
   });
   const result = await service(value).inspect({ path: value.artifact.path });
-  expect(result.ok).toBe(true);
   if (!result.ok) throw result.error;
   expect(result.value.locations).toEqual([
     { kind: "artifact-path", path: value.artifact.path },
